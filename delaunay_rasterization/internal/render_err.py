@@ -109,18 +109,12 @@ def render_err(gt_image, gt_mask, camera: Camera, model, tile_size=16, min_t=0.1
         tcam=tcam,
     )
 
-    # Null distortion anchor (kernel signature gained dist_anchor for the
-    # anchored double-hump distortion; the error-votes pass never anchors).
-    _null_anchor = torch.zeros((render_grid.image_height,
-                                render_grid.image_width, 3),
-                               device=vertices.device)
     splat_kernel_with_args = shader.splat_tiled(
         **args,
         distortion_img=distortion_img,
         xyzd_img=xyzd_img,
         tet_alive=tet_alive,
         median_depth_img=median_depth_img,
-        dist_anchor=_null_anchor,
         ray_jitter=ray_jitter,
     )
     splat_kernel_with_args.launchRaw(

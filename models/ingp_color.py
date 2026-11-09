@@ -20,6 +20,8 @@ from scipy.spatial import  Delaunay
 import open3d as o3d
 from utils.model_util import *
 from models.base_model import BaseModel
+from utils.density_pruning import density_keep_mask, camera_density_gate
+from utils.camera_density_pruning import DeletedCells
 from utils.ingp_util import grid_scale, compute_grid_offsets
 from utils.hashgrid import HashEmbedderOptimized
 from utils import hashgrid
@@ -316,6 +318,11 @@ class Model(BaseModel):
                  **kwargs):
         super().__init__()
         self.device = vertices.device
+        self.view_density_threshold = float(kwargs.get('view_density_threshold', 0.0))
+        self.view_density_radius = float(kwargs.get('view_density_radius', 0.25))
+        if (not math.isfinite(self.view_density_threshold) or self.view_density_threshold < 0
+                or not math.isfinite(self.view_density_radius) or self.view_density_radius <= 0):
+            raise ValueError('Invalid per-view density threshold or radius')
         self.density_offset = density_offset
         self.max_sh_deg = max_sh_deg
         self.current_sh_deg = current_sh_deg
@@ -473,6 +480,10 @@ class Model(BaseModel):
             if self.ablate_gradient:
                 grd = torch.zeros_like(grd)
             centroids = vertices[indices[start:end]].mean(dim=1)
+            if self.view_density_threshold > 0:
+                density = camera_density_gate(
+                    density, centroids, camera.camera_center.to(self.device),
+                    self.scene_scaling, self.view_density_threshold, self.view_density_radius)
             sh_reshaped = sh.reshape(-1, max(sh_dim, 1), 3) if sh_dim > 0 else torch.zeros(end - start, 0, 3, device=self.device)
             shs[start:end] = sh_reshaped[:, :sh_dim, :]
             dvrgbs = activate_output(camera.camera_center.to(self.device),
@@ -602,6 +613,12 @@ class Model(BaseModel):
         model.min_t = getattr(config, 'min_t', 0.2)
         model.indices = torch.as_tensor(indices).cuda()
         model.empty_indices = torch.as_tensor(empty_indices).cuda()
+        deletion_path = path / 'deleted_cells.pt'
+        if deletion_path.exists():
+            model.deleted_cells = DeletedCells(torch.load(
+                deletion_path, map_location=model.device, weights_only=True)['indices'])
+            if not model.deleted_cells.keep(model.indices).all():
+                raise ValueError('Checkpoint contains a previously deleted cell')
         model.compute_adjacency()
         return model
 
@@ -843,7 +860,11 @@ class Model(BaseModel):
         self.faces, self.side_index = get_tet_adjacency(self.indices)
 
     @torch.no_grad()
-    def update_triangulation(self, high_precision=False, density_threshold=0.0, alpha_threshold=0.0):
+    def update_triangulation(self, high_precision=False, density_threshold=None, alpha_threshold=0.0):
+        # Training installs a ramped world-space threshold before rebuilding.
+        # Keep it for rebuilds triggered by splitting/removing points as well.
+        if density_threshold is None:
+            density_threshold = getattr(self, 'training_density_threshold', 0.0)
         torch.cuda.empty_cache()
 
         verts = self.vertices
@@ -877,8 +898,10 @@ class Model(BaseModel):
         #     self.compute_adjacency()
         if density_threshold > 0 or alpha_threshold > 0:
             tet_density = self.calc_tet_density()
-            tet_alpha = self.calc_tet_alpha(mode="min", density=tet_density)
-            mask = (tet_density > density_threshold) | (tet_alpha > alpha_threshold)
+            tet_alpha = (self.calc_tet_alpha(mode="min", density=tet_density)
+                         if alpha_threshold > 0 else None)
+            mask = density_keep_mask(tet_density, density_threshold,
+                                     alpha=tet_alpha, alpha_threshold=alpha_threshold)
             self.empty_indices = self.indices[~mask]
             self.indices = self.indices[mask]
             self.mask = mask
@@ -886,6 +909,19 @@ class Model(BaseModel):
             self.empty_indices = torch.empty((0, 4), dtype=self.indices.dtype, device='cuda')
             # self.mask = torch.ones((self.full_indices.shape[0]), dtype=bool, device='cuda')
 
+        # Delaunay recreates cells from vertices; deleted cell identities must
+        # not silently re-enter the globally shared render topology.
+        ledger = getattr(self, 'deleted_cells', None)
+        if ledger is not None:
+            keep = ledger.keep(self.indices)
+            if not keep.any():
+                raise ValueError('Deleted cells cover every rebuilt tetrahedron')
+            self.empty_indices = torch.cat([self.empty_indices, self.indices[~keep]])
+            self.indices = self.indices[keep]
+
+        self.density_prune_stats = dict(
+            raw_threshold=float(density_threshold),
+            kept=int(self.indices.shape[0]), removed=int(self.empty_indices.shape[0]))
         self.compute_adjacency()
         torch.cuda.empty_cache()
 
@@ -1118,6 +1154,12 @@ class TetOptimizer:
                 param_group['lr'] = self.normal_scheduler_args(local)
 
     def add_points(self, new_verts: torch.Tensor, clone_indices=None, raw_verts=False):
+        ledger = getattr(self.model, 'deleted_cells', None)
+        if ledger is not None:
+            old_n = self.model.interior_vertices.shape[0]
+            mapping = torch.arange(len(self.model.vertices), device=self.model.device)
+            mapping[old_n:] += len(new_verts)  # exterior IDs move after insertion
+            ledger.remap(mapping)
         if clone_indices is not None:
             # Average the 4 vertex normals of the source tet
             normals = self.model.vertex_normals
@@ -1140,6 +1182,13 @@ class TetOptimizer:
 
     def remove_points(self, keep_mask: torch.Tensor):
         keep_mask = keep_mask[:self.model.interior_vertices.shape[0]]
+        ledger = getattr(self.model, 'deleted_cells', None)
+        if ledger is not None:
+            kept = torch.cat([keep_mask.bool(), torch.ones(
+                len(self.model.ext_vertices), dtype=torch.bool, device=self.model.device)])
+            mapping = torch.full((len(kept),), -1, dtype=torch.long, device=self.model.device)
+            mapping[kept] = torch.arange(int(kept.sum()), device=self.model.device)
+            ledger.remap(mapping)
         if self.visibility_max is not None:
             self.visibility_max = self.visibility_max[keep_mask]
             self.vis_obs = self.vis_obs[keep_mask]

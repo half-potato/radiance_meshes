@@ -527,16 +527,19 @@ class WarpFaceTracer:
     Args:
         vertices: [V, 3] float tensor on cuda.
         indices: [T, 4] int tensor on cuda.
+        bvh_constructor: Optional Warp BVH builder. SAH trades build time for
+            faster queries on static meshes with overlapping face bounds.
     """
 
     def __init__(self, vertices: torch.Tensor, indices: torch.Tensor,
-                 tet_mask: "torch.Tensor | None" = None):
+                 tet_mask: "torch.Tensor | None" = None, *, bvh_constructor=None):
         wp.init()
         device = vertices.device
         # Keep torch tensors alive: warp views share their memory.
         self._verts = vertices.detach().to(torch.float32).contiguous()
         self._tets = indices.to(torch.int32).contiguous()
         self._wp_device = wp.device_from_torch(device)
+        self._bvh_constructor = bvh_constructor
         self.mesh = None
         self.rebuild(tet_mask)
 
@@ -574,6 +577,7 @@ class WarpFaceTracer:
         self.mesh = wp.Mesh(
             points=wp.from_torch(self._verts, dtype=wp.vec3),
             indices=wp.from_torch(self._faces),
+            bvh_constructor=self._bvh_constructor,
         )
 
     def refit(self, vertices: "torch.Tensor | None" = None):

@@ -151,5 +151,11 @@ class BaseModel(nn.Module):
             "vertex": vertex_dict,
             "tetrahedron": tetra_dict,
         }
+        # tinyplypy cannot read zero-row list properties; ckpt.pth still
+        # preserves the explicit (0, 4) tensor when there are no empty tets.
+        if self.empty_indices.numel():
+            data_dict["empty_tetrahedron"] = {
+                "indices": self.empty_indices.detach().cpu().numpy().astype(np.int32),
+            }
 
         tinyplypy.write_ply(str(path), data_dict, is_binary=True)

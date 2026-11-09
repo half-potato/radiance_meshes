@@ -53,7 +53,7 @@ class ShaderManager:
     def get_shared_ray_flash(self, tile_height, tile_width, aux_dim, material_mode=0, component=0):
         if aux_dim < 8:
             raise ValueError("Shared-ray flash requires roughness and diffuse albedo channels")
-        if material_mode not in range(4) or component not in range(4):
+        if material_mode not in range(6) or component not in range(5):
             raise ValueError("Invalid flash material/component selector")
         if material_mode and aux_dim < 13:
             raise ValueError("Flash material requires five extra auxiliary channels")
